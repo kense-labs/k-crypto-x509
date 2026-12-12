@@ -1,0 +1,8 @@
+{
+  "scope": "固定 Ed25519 根公钥直接签发的 DER v3 叶证书，校验签名、UTC 时间与唯一小写 DNS SAN。仅允许单个 SAN 扩展，时间参数格式 YYYYMMDDhhmmss。不支持中间证书、撤销或完整 PKIX。",
+  "domain": "本地 CA 签发 localhost，覆盖时间边界、域名错误、签名逐字节篡改与输出保留。",
+  "mutant": [
+    "    if before < 0 || validity.pos != validity.end || now < before || now > after { return false; }",
+    "    if before < 0 || validity.pos != validity.end || now < before || now >= after { return false; }"
+  ]
+}
