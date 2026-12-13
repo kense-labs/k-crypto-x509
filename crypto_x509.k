@@ -1,7 +1,9 @@
 namespace crypto_x509;
 
 import std;
+import base64;
 import .internal.crypto_ecdsa;
+import .internal.digest_sha2;
 
 // SHA-512 constants use the fractional roots of consecutive primes.
 let K512: u64[80] = [
@@ -337,5 +339,396 @@ fn validate_p256(leaf: const u8[:], intermediate: const u8[:], anchor: const u8[
     var key = crypto_ecdsa::PublicKey { .. };
     if crypto_ecdsa::init(key, point) != 0 { return false; }
     for i in 65 { out[i] = point[i]; }
+    return true;
+}
+
+// Dynamiclistener SAN validation, RFC 6125 wildcard coverage, annotations, expiry, and P-256 issuance.
+fn parse_ipv4(s: const u8[:], out: u8[:]) -> bool {
+    if out.len != 4 || s.len < 7 || s.len > 15 { return false; }
+    var part = 0; var val = 0; var digits = 0;
+    for i in s.len {
+        let c = s[i];
+        if c == '.' {
+            if digits == 0 || part >= 3 { return false; }
+            out[part] = val as u8; part += 1; val = 0; digits = 0;
+            continue;
+        }
+        if c < '0' || c > '9' { return false; }
+        if digits > 0 && val == 0 { return false; }
+        val = val * 10 + c - '0';
+        digits += 1;
+        if val > 255 || digits > 3 { return false; }
+    }
+    if part != 3 || digits == 0 { return false; }
+    out[3] = val as u8;
+    return true;
+}
+fn hex_nibble(c: u8) -> i64 {
+    if c >= '0' && c <= '9' { return c - '0'; }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10; }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10; }
+    return -1;
+}
+fn parse_ipv6(s: const u8[:], out: u8[:]) -> bool {
+    if out.len != 16 || s.len < 2 || s.len > 39 { return false; }
+    var head: u16[8] = [0; 8]; var tail: u16[8] = [0; 8];
+    var hlen = 0; var tlen = 0; var split = false;
+    var i = 0;
+    if s[0] == ':' {
+        if s.len < 2 || s[1] != ':' { return false; }
+        split = true; i = 2;
+        if i == s.len { for k in 16 { out[k] = 0; } return true; }
+    }
+    while i < s.len {
+        var v: u32 = 0; var d = 0;
+        while i < s.len && s[i] != ':' {
+            let n = hex_nibble(s[i]);
+            if n < 0 || d >= 4 { return false; }
+            v = (v << 4) | (n as u32);
+            d += 1; i += 1;
+        }
+        if d == 0 { return false; }
+        if !split {
+            if hlen >= 8 { return false; }
+            head[hlen] = v as u16; hlen += 1;
+        } else {
+            if hlen + tlen >= 7 { return false; }
+            tail[tlen] = v as u16; tlen += 1;
+        }
+        if i == s.len { break; }
+        i += 1;
+        if i == s.len { return false; }
+        if s[i] == ':' {
+            if split { return false; }
+            split = true; i += 1;
+            if i == s.len { break; }
+            if s[i] == ':' { return false; }
+        }
+    }
+    if !split && hlen != 8 { return false; }
+    if split && hlen + tlen >= 8 { return false; }
+    var words: u16[8] = [0; 8];
+    for j in hlen { words[j] = head[j]; }
+    for j in tlen { words[8 - tlen + j] = tail[j]; }
+    for j in 8 {
+        out[j * 2] = (words[j] >> 8) as u8;
+        out[j * 2 + 1] = (words[j] & 255) as u8;
+    }
+    return true;
+}
+fn san_is_wildcard(cn: const u8[:]) -> bool {
+    return starts_with(cn, "*.");
+}
+fn san_valid(cn: const u8[:]) -> bool {
+    if cn.len == 0 || cn.len > 253 { return false; }
+    var v4: u8[4] = [0; 4];
+    if parse_ipv4(cn, v4) { return true; }
+    var v6: u8[16] = [0; 16];
+    if parse_ipv6(cn, v6) { return true; }
+    if san_is_wildcard(cn) {
+        let rest = cn[2..];
+        var dot = false;
+        for c in rest { if c == '.' { dot = true; } }
+        return dot && dns_name(rest);
+    }
+    return dns_name(cn);
+}
+fn san_covered_by_wildcard(cn: const u8[:], existing_nl: const u8[:]) -> bool {
+    if !san_valid(cn) || san_is_wildcard(cn) { return false; }
+    var v4: u8[4] = [0; 4]; var v6: u8[16] = [0; 16];
+    if parse_ipv4(cn, v4) || parse_ipv6(cn, v6) { return false; }
+    var dot = -1;
+    for i in cn.len { if cn[i] == '.' { dot = i; break; } }
+    if dot < 1 { return false; }
+    let parent = str("*", cn[dot..]);
+    for line in split(existing_nl, '\n') {
+        if line == parent[..] { return true; }
+    }
+    return false;
+}
+fn cn_annotation_key(cn: const u8[:], out: u8[>..]&) -> bool {
+    if out.len != 0 || !san_valid(cn) { return false; }
+    let raw = str("listener.cattle.io/cn-", cn);
+    var needs_hash = raw.len >= 64;
+    for c in raw { if c == ':' || c == '*' { needs_hash = true; } }
+    if !needs_hash {
+        out.append(raw);
+        return true;
+    }
+    let digest = digest_sha2::sha256_hex(raw);
+    let lim = if raw.len > 56 { 56 } else { raw.len };
+    for i in lim {
+        let c = raw[i];
+        out.push(if c == ':' || c == '*' { '_' } else { c });
+    }
+    out.push('-');
+    out.append(digest[..6]);
+    return true;
+}
+fn needs_update(existing_nl: const u8[:], requested_nl: const u8[:], max_sans: i64) -> bool {
+    if max_sans < 0 { return false; }
+    var count = 0;
+    for line in split(existing_nl, '\n') {
+        if line.len > 0 && san_valid(line) { count += 1; }
+    }
+    for req in split(requested_nl, '\n') {
+        if req.len == 0 || !san_valid(req) { continue; }
+        var present = false;
+        for ex in split(existing_nl, '\n') {
+            if ex == req { present = true; break; }
+        }
+        if present || san_covered_by_wildcard(req, existing_nl) { continue; }
+        if max_sans > 0 && count >= max_sans { return false; }
+        return true;
+    }
+    return false;
+}
+
+// Civil calendar math for certificate expiration window checks (1950-9999).
+fn before_year(y: i64) -> i64 {
+    let n = y - 1;
+    return 365 * n + n / 4 - n / 100 + n / 400;
+}
+fn month_days(y: i64, m: i64) -> i64 {
+    if m == 2 && y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) { return 29; }
+    let lengths = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    return lengths[m - 1];
+}
+fn civil_seconds(t: i64) -> i64 {
+    if !valid_date(t) { return -1; }
+    let y = t / 10000000000;
+    let m = t / 100000000 % 100;
+    let d = t / 1000000 % 100;
+    var days = before_year(y) + d - 1;
+    for k in 1..m { days += month_days(y, k); }
+    return days * 86400 + t / 10000 % 100 * 3600 + t / 100 % 100 * 60 + t % 100;
+}
+fn cert_not_after(der: const u8[:]) -> i64 {
+    if der.len == 0 || der.len > 16384 { return -1; }
+    var doc = Span { 0, 0, der.len };
+    var seq = Span { .. }; var t = Span { .. }; var tmp = Span { .. }; var v = Span { .. };
+    if !tlv(der, doc, 48, seq) || doc.pos != doc.end || !tlv(der, seq, 48, t) { return -1; }
+    if !tlv(der, t, 160, tmp) || !tlv(der, t, 2, tmp) || !tlv(der, t, 48, tmp) || !tlv(der, t, 48, tmp) || !tlv(der, t, 48, v) { return -1; }
+    let before = cert_time(der, v);
+    let after = cert_time(der, v);
+    if !valid_date(before) || !valid_date(after) || v.pos != v.end { return -1; }
+    return after;
+}
+fn cert_is_expiring(der: const u8[:], now: i64, warn_days: i64) -> bool {
+    if warn_days < 0 || !valid_date(now) { return false; }
+    let after = cert_not_after(der);
+    if after < 0 { return false; }
+    let end_sec = civil_seconds(after);
+    let now_sec = civil_seconds(now);
+    if end_sec < 0 || now_sec < 0 { return false; }
+    return end_sec - now_sec <= warn_days * 86400;
+}
+
+// SHA-1 for dynamiclistener listener.cattle.io/fingerprint = SHA1=<UPPER HEX>.
+fn rotl32(v: u32, n: u32) -> u32 {
+    return (v << n) | (v >> (32 - n));
+}
+fn sha1(data: const u8[:]) -> u8[20] {
+    var h0: u32 = 0x67452301; var h1: u32 = 0xefcdab89; var h2: u32 = 0x98badcfe; var h3: u32 = 0x10325476; var h4: u32 = 0xc3d2e1f0;
+    var msg = str(data);
+    msg.push(128);
+    while msg.len % 64 != 56 { msg.push(0); }
+    let bits: u64 = (data.len as u64) * 8;
+    for j in 8 { msg.push(((bits >> ((7 - j) * 8) as u64) & 255) as! u8); }
+    var w: u32[80] = [0; 80];
+    for chunk in msg.len / 64 {
+        let base = chunk * 64;
+        for i in 16 {
+            let p = base + i * 4;
+            w[i] = ((msg[p] as u32) << 24) | ((msg[p + 1] as u32) << 16) | ((msg[p + 2] as u32) << 8) | msg[p + 3];
+        }
+        for i in 16..80 { w[i] = rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1); }
+        var a = h0; var b = h1; var c = h2; var d = h3; var e = h4;
+        for i in 80 {
+            var f: u32 = 0; var k: u32 = 0;
+            if i < 20 { f = (b & c) | ((~b) & d); k = 0x5a827999; }
+            else if i < 40 { f = b ^ c ^ d; k = 0x6ed9eba1; }
+            else if i < 60 { f = (b & c) | (b & d) | (c & d); k = 0x8f1bbcdc; }
+            else { f = b ^ c ^ d; k = 0xca62c1d6; }
+            let temp = rotl32(a, 5) + f + e + k + w[i];
+            e = d; d = c; c = rotl32(b, 30); b = a; a = temp;
+        }
+        h0 = h0 + a; h1 = h1 + b; h2 = h2 + c; h3 = h3 + d; h4 = h4 + e;
+    }
+    let words: u32[5] = [h0, h1, h2, h3, h4];
+    var out: u8[20] = [0; 20];
+    for i in 5 {
+        out[i * 4] = ((words[i] >> 24) & 255) as! u8;
+        out[i * 4 + 1] = ((words[i] >> 16) & 255) as! u8;
+        out[i * 4 + 2] = ((words[i] >> 8) & 255) as! u8;
+        out[i * 4 + 3] = (words[i] & 255) as! u8;
+    }
+    return out;
+}
+fn cert_fingerprint_sha1(der: const u8[:], out: u8[>..]&) -> bool {
+    if out.len != 0 || der.len > 16384 { return false; }
+    let digest = sha1(der);
+    let hex = "0123456789ABCDEF";
+    out.append("SHA1=");
+    for b in digest {
+        out.push(hex[(b >> 4) as i64]);
+        out.push(hex[(b & 15) as i64]);
+    }
+    return true;
+}
+fn pem_encode(label: const u8[:], der: const u8[:], out: u8[>..]&) -> bool {
+    if label.len == 0 || der.len == 0 || der.len > 16384 { return false; }
+    for c in label { if !(c == ' ' || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) { return false; } }
+    var b64: u8[>..] = [];
+    base64::encode(b64, der);
+    out.append("-----BEGIN "); out.append(label); out.append("-----\n");
+    var pos = 0;
+    while pos < b64.len {
+        let take = min(64, b64.len - pos);
+        out.append(b64[pos..pos + take]);
+        out.push('\n');
+        pos += take;
+    }
+    out.append("-----END "); out.append(label); out.append("-----\n");
+    return true;
+}
+
+// Pure-K RFC 5280 v3 P-256 server certificate issuance.
+fn der_push_len(n: i64, out: u8[>..]&) {
+    if n < 128 { out.push(n as u8); }
+    else if n < 256 { out.push(129); out.push(n as u8); }
+    else { out.push(130); out.push((n >> 8) as u8); out.push((n & 255) as u8); }
+}
+fn der_wrap(tag: u8, body: const u8[:], out: u8[>..]&) {
+    out.push(tag);
+    der_push_len(body.len, out);
+    out.append(body);
+}
+fn push_2digits(v: i64, out: u8[>..]&) {
+    out.push((48 + v / 10 % 10) as u8);
+    out.push((48 + v % 10) as u8);
+}
+fn der_time(t: i64, out: u8[>..]&) {
+    var body = str("");
+    let y = t / 10000000000;
+    if y >= 1950 && y <= 2049 {
+        push_2digits(y % 100, body);
+    } else {
+        push_2digits(y / 100, body);
+        push_2digits(y % 100, body);
+    }
+    push_2digits(t / 100000000 % 100, body);
+    push_2digits(t / 1000000 % 100, body);
+    push_2digits(t / 10000 % 100, body);
+    push_2digits(t / 100 % 100, body);
+    push_2digits(t % 100, body);
+    body.push('Z');
+    der_wrap(if y >= 1950 && y <= 2049 { 23 } else { 24 }, body, out);
+}
+fn der_rdn(oid: const u8[:], val: const u8[:], out: u8[>..]&) {
+    var attr = str("");
+    der_wrap(6, oid, attr);
+    der_wrap(12, val, attr);
+    var seq = str("");
+    der_wrap(48, attr, seq);
+    der_wrap(49, seq, out);
+}
+fn local_sec1(key: const u8[:]) -> bool {
+    if key.len != 121 { return false; }
+    var derived: u8[121] = [0; 121];
+    return crypto_ecdsa::encode_sec1(key[7..39], derived) && derived[..] == key;
+}
+fn generate_p256_key(sec1_out: u8[:]) -> bool {
+    return crypto_ecdsa::generate_sec1(sec1_out);
+}
+fn valid_label_text(s: const u8[:]) -> bool {
+    if s.len == 0 || s.len > 64 { return false; }
+    for c in s { if c < 32 || c > 126 { return false; } }
+    return true;
+}
+fn issue_server_cert(
+    ca_der: const u8[:], ca_key_sec1: const u8[:], leaf_key_sec1: const u8[:],
+    cn: const u8[:], org: const u8[:], sans_nl: const u8[:], serial: const u8[:],
+    not_before: i64, not_after: i64, out_der: u8[>..]&,
+) -> bool {
+    if out_der.len != 0 || !valid_label_text(cn) || !valid_label_text(org) { return false; }
+    if !valid_date(not_before) || !valid_date(not_after) || civil_seconds(not_before) >= civil_seconds(not_after) { return false; }
+    if serial.len == 0 || serial.len > 20 || serial[0] >= 128 || (serial[0] == 0 && (serial.len == 1 || serial[1] < 128)) { return false; }
+    if !local_sec1(ca_key_sec1) || !local_sec1(leaf_key_sec1) { return false; }
+    var ca = Certificate { .. };
+    if !p256_cert(ca_der, not_before, true, "", ca) { return false; }
+    if ca_key_sec1[56..121] != ca_der[ca.pub.first..ca.pub.end] { return false; }
+    // Build deduplicated SAN GeneralNames sequence.
+    var san_items = str("");
+    var san_count = 0;
+    var seen = str("\n");
+    for line in split(sans_nl, '\n') {
+        if line.len == 0 { continue; }
+        if !san_valid(line) { return false; }
+        let needle = str("\n", line, "\n");
+        if find(seen, needle) >= 0 { continue; }
+        seen.append(line); seen.push('\n');
+        var v4: u8[4] = [0; 4]; var v6: u8[16] = [0; 16];
+        if parse_ipv4(line, v4) {
+            der_wrap(135, v4, san_items);
+        } else if parse_ipv6(line, v6) {
+            der_wrap(135, v6, san_items);
+        } else {
+            der_wrap(130, line, san_items);
+        }
+        san_count += 1;
+        if san_count > 64 { return false; }
+    }
+    if san_count == 0 { return false; }
+    var san_seq = str("");
+    der_wrap(48, san_items, san_seq);
+    var san_ext_body = str("\x06\x03\x55\x1d\x11");
+    der_wrap(4, san_seq, san_ext_body);
+    var san_ext = str("");
+    der_wrap(48, san_ext_body, san_ext);
+
+    var exts_body = str("");
+    // BasicConstraints (CA:FALSE, critical), KeyUsage (digitalSignature|keyEncipherment, critical), EKU (serverAuth)
+    exts_body.append("\x30\x0c\x06\x03\x55\x1d\x13\x01\x01\xff\x04\x02\x30\x00");
+    exts_body.append("\x30\x0e\x06\x03\x55\x1d\x0f\x01\x01\xff\x04\x04\x03\x02\x05\xa0");
+    exts_body.append("\x30\x13\x06\x03\x55\x1d\x25\x04\x0c\x30\x0a\x06\x08\x2b\x06\x01\x05\x05\x07\x03\x01");
+    exts_body.append(san_ext);
+    var exts_seq = str("");
+    der_wrap(48, exts_body, exts_seq);
+
+    var validity_body = str("");
+    der_time(not_before, validity_body);
+    der_time(not_after, validity_body);
+
+    var subj_body = str("");
+    der_rdn("\x55\x04\x0a", org, subj_body);
+    der_rdn("\x55\x04\x03", cn, subj_body);
+
+    var spki = str("\x30\x59\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07\x03\x42\x00");
+    spki.append(leaf_key_sec1[56..121]);
+
+    var tbs_body = str("\xa0\x03\x02\x01\x02");
+    der_wrap(2, serial, tbs_body);
+    tbs_body.append("\x30\x0a\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02");
+    der_wrap(48, ca_der[ca.subject.first..ca.subject.end], tbs_body);
+    der_wrap(48, validity_body, tbs_body);
+    der_wrap(48, subj_body, tbs_body);
+    tbs_body.append(spki);
+    der_wrap(163, exts_seq, tbs_body);
+
+    var tbs = str("");
+    der_wrap(48, tbs_body, tbs);
+    var sig = str("");
+    if !crypto_ecdsa::sign_p256(ca_key_sec1[7..39], ca_key_sec1[56..121], tbs, sig) { return false; }
+
+    var sig_bits = str("\x00");
+    sig_bits.append(sig);
+    var cert_body = str(tbs);
+    cert_body.append("\x30\x0a\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02");
+    der_wrap(3, sig_bits, cert_body);
+    var final_der = str("");
+    der_wrap(48, cert_body, final_der);
+    if final_der.len > 16384 { return false; }
+    out_der.append(final_der);
     return true;
 }

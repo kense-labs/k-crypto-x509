@@ -39,4 +39,163 @@ fn main() {
         let expected = kind < 2 && i % 15 < 3;
         law(72 + i, expected, ok, if expected { output[..] == point } else { output[..] == sentinel[..] });
     }
+
+    // 222..245 (24): SAN validation, RFC 6125 wildcard coverage, and dynamiclistener annotation keys.
+    let san_samples = ["localhost", "*.example.com", "10.43.0.1", "2001:db8::1", "", "*", "*.*.a.b", "999.0.0.1"];
+    for i in 8 {
+        let ok = crypto_x509::san_valid(san_samples[i]);
+        law(222 + i, i < 4, ok, true);
+    }
+    let wc_targets = ["foo.example.com", "bar.example.com", "a.b.example.com", "example.com", "*.example.com", "foo.other.com", "127.0.0.1", "::1"];
+    for i in 8 {
+        let ok = crypto_x509::san_covered_by_wildcard(wc_targets[i], "*.example.com\n127.0.0.1");
+        law(230 + i, i < 2, ok, true);
+    }
+    let ak_in = ["localhost", "127.0.0.1", "*.example.com", "::1", "2001:db8::1", "very-long-hostname-exceeding-sixty-four-bytes.cluster.local", "bad host", "localhost"];
+    let ak_want = [
+        "listener.cattle.io/cn-localhost",
+        "listener.cattle.io/cn-127.0.0.1",
+        "listener.cattle.io/cn-_.example.com-36b9f3",
+        "listener.cattle.io/cn-__1-f16284",
+        "listener.cattle.io/cn-2001_db8__1-387193",
+        "listener.cattle.io/cn-very-long-hostname-exceeding-sixty-7c78c4",
+        "",
+        "kept",
+    ];
+    for i in 8 {
+        var out = str(if i == 7 { "kept" } else { "" });
+        let ok = crypto_x509::cn_annotation_key(ak_in[i], out);
+        law(238 + i, i < 6, ok, out[..] == ak_want[i]);
+    }
+
+    // 246..269 (24): needs_update & MaxSANs boundary checks.
+    let nu_ex = [
+        "localhost\n*.example.com", "localhost\n*.example.com", "localhost\n*.example.com", "localhost\n*.example.com",
+        "localhost\n127.0.0.1", "localhost\n127.0.0.1", "localhost\n127.0.0.1", "localhost\n127.0.0.1",
+        "", "", "127.0.0.1", "*.example.com",
+    ];
+    let nu_req = [
+        "localhost", "foo.example.com", "a.b.example.com", "*.example.com",
+        "kubernetes.default.svc", "kubernetes.default.svc", "127.0.0.1", "",
+        "localhost", "bad host", "10.43.0.1", "example.com",
+    ];
+    let nu_max = [10, 10, 10, 10, 2, 3, 2, 2, 0, 5, 1, 5];
+    let nu_exp = [false, false, true, false, false, true, false, false, true, false, false, true];
+    for i in 12 {
+        let ok = crypto_x509::needs_update(nu_ex[i], nu_req[i], nu_max[i]);
+        law(246 + i, nu_exp[i], ok, true);
+    }
+    let nu_ex2 = [
+        "*.k3s.local", "*.k3s.local", "a.k3s.local\nb.k3s.local\nc.k3s.local", "a.k3s.local\nb.k3s.local\nc.k3s.local",
+        "localhost", "localhost", "2001:db8::1", "2001:db8::1",
+        "localhost\n127.0.0.1", "localhost\n127.0.0.1", "localhost", "",
+    ];
+    let nu_req2 = [
+        "node1.k3s.local", "*.other.local", "d.k3s.local", "d.k3s.local",
+        "127.0.0.1", "127.0.0.1", "2001:db8::1", "2001:db8::2",
+        "foo.local", "foo.local", "bad host\n10.43.0.1", "",
+    ];
+    let nu_max2 = [5, 5, 3, 4, 0, -1, 1, 2, 1, 0, 5, 0];
+    let nu_exp2 = [false, true, false, true, true, false, false, true, false, true, true, false];
+    for i in 12 {
+        let ok = crypto_x509::needs_update(nu_ex2[i], nu_req2[i], nu_max2[i]);
+        law(258 + i, nu_exp2[i], ok, true);
+    }
+
+    // 270..293 (24): cert_not_after & cert_is_expiring across renewal windows.
+    let exp_times = [20270101000000, 20270912161012, 20270913161012, 20271212161012, 20271213000000, 20280101000000];
+    for i in 12 {
+        let w = if i < 6 { 90 } else { 120 };
+        let t = exp_times[i % 6];
+        let ok = crypto_x509::cert_is_expiring(leaf, t, w);
+        let expected = if i < 6 { i % 6 >= 2 } else { i % 6 >= 1 };
+        law(270 + i, expected, ok, crypto_x509::cert_not_after(leaf) == 20271212161012);
+    }
+    for i in 6 {
+        let ok = crypto_x509::cert_is_expiring(direct, exp_times[i], 90);
+        law(282 + i, i >= 2, ok, crypto_x509::cert_not_after(direct) == 20271212161012);
+    }
+    law(288, false, crypto_x509::cert_is_expiring(leaf, 20271212161012, -1), true);
+    law(289, false, crypto_x509::cert_is_expiring(leaf, 20270229000000, 90), true);
+    law(290, false, crypto_x509::cert_is_expiring("", 20270101000000, 90), crypto_x509::cert_not_after("") == -1);
+    law(291, false, crypto_x509::cert_is_expiring(leaf[..20], 20270101000000, 90), crypto_x509::cert_not_after(leaf[..20]) == -1);
+    law(292, true, crypto_x509::cert_is_expiring(leaf, 20271212161012, 0), true);
+    law(293, false, crypto_x509::cert_is_expiring(leaf, 20271212161011, 0), true);
+
+    // 294..309 (16): cert_fingerprint_sha1 & pem_encode.
+    let ca_key = "\x30\x77\x02\x01\x01\x04\x20\xa7\xbf\x3d\x0f\xc9\xaf\x86\x36\x0f\xd1\x2a\x8c\x0e\xd9\xdf\x5c\xc7\x5b\x54\x5c\x87\xf5\xe3\x4d\x74\x66\xe0\x61\xcb\x4b\x44\x0a\xa0\x0a\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07\xa1\x44\x03\x42\x00\x04\x5a\xc6\xed\xa3\x1b\x41\x2b\xf2\xc5\x96\xb7\x7e\xbc\x6f\xa7\x78\x75\x9c\xbf\x64\xcb\x93\x19\x1e\x78\xdb\xf4\x10\x53\x0a\xf6\x03\xc1\xc3\x76\x75\xb8\x98\xc1\xe7\xb4\xc3\xed\x34\x38\xd9\x15\x56\xb8\x33\xbb\x74\x1a\x5e\x41\x4d\xeb\x44\x7a\x21\xea\x8d\x2b\x82";
+    let leaf_key = "\x30\x77\x02\x01\x01\x04\x20\x86\x7a\x29\x4c\xec\xfb\x4c\x07\x0b\x0b\x96\x1b\xa7\x3e\xc1\x6a\x88\xdb\x91\xe5\x19\x2e\xc1\xe2\x4f\x34\x76\xec\xfa\x37\xc4\x5a\xa0\x0a\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07\xa1\x44\x03\x42\x00\x04\x3f\xa6\x66\x3b\x7a\x96\xeb\x55\xac\x91\xf4\x64\xda\xdc\xdc\xcc\x0e\x58\xb9\xd7\x64\x66\x46\xe1\x3b\xdd\x04\x3c\x94\x9c\xb5\x86\x5b\x6a\x3f\xf3\x81\x81\x6e\x92\x8a\xbc\x86\xb1\xa2\x0d\x21\x95\x7e\xf7\xb8\x0b\x18\x6a\xf8\x8d\x88\x1a\xbe\x0c\x79\x9d\xe4\x4a";
+    let ca_cert = "\x30\x82\x01\xba\x30\x82\x01\x60\xa0\x03\x02\x01\x02\x02\x14\x4e\x4c\x64\x8c\x78\xa6\xff\x81\xd9\x8e\x29\x90\x51\xfb\xbf\x3d\xd7\xbc\xbb\x0a\x30\x0a\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02\x30\x29\x31\x11\x30\x0f\x06\x03\x55\x04\x0a\x0c\x08\x6b\x33\x73\x2d\x74\x65\x73\x74\x31\x14\x30\x12\x06\x03\x55\x04\x03\x0c\x0b\x6b\x33\x73\x2d\x74\x65\x73\x74\x2d\x63\x61\x30\x1e\x17\x0d\x32\x36\x31\x32\x31\x33\x30\x32\x33\x39\x31\x30\x5a\x17\x0d\x33\x36\x31\x32\x31\x30\x30\x32\x33\x39\x31\x30\x5a\x30\x29\x31\x11\x30\x0f\x06\x03\x55\x04\x0a\x0c\x08\x6b\x33\x73\x2d\x74\x65\x73\x74\x31\x14\x30\x12\x06\x03\x55\x04\x03\x0c\x0b\x6b\x33\x73\x2d\x74\x65\x73\x74\x2d\x63\x61\x30\x59\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07\x03\x42\x00\x04\x5a\xc6\xed\xa3\x1b\x41\x2b\xf2\xc5\x96\xb7\x7e\xbc\x6f\xa7\x78\x75\x9c\xbf\x64\xcb\x93\x19\x1e\x78\xdb\xf4\x10\x53\x0a\xf6\x03\xc1\xc3\x76\x75\xb8\x98\xc1\xe7\xb4\xc3\xed\x34\x38\xd9\x15\x56\xb8\x33\xbb\x74\x1a\x5e\x41\x4d\xeb\x44\x7a\x21\xea\x8d\x2b\x82\xa3\x66\x30\x64\x30\x1d\x06\x03\x55\x1d\x0e\x04\x16\x04\x14\x9f\xa6\xfe\x80\x81\x3e\xf7\x09\x22\xab\x9d\x94\x25\x14\x52\x3c\x94\x30\x26\x00\x30\x1f\x06\x03\x55\x1d\x23\x04\x18\x30\x16\x80\x14\x9f\xa6\xfe\x80\x81\x3e\xf7\x09\x22\xab\x9d\x94\x25\x14\x52\x3c\x94\x30\x26\x00\x30\x12\x06\x03\x55\x1d\x13\x01\x01\xff\x04\x08\x30\x06\x01\x01\xff\x02\x01\x01\x30\x0e\x06\x03\x55\x1d\x0f\x01\x01\xff\x04\x04\x03\x02\x01\x06\x30\x0a\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02\x03\x48\x00\x30\x45\x02\x21\x00\xbf\x4d\xf9\xff\xc1\x1d\x70\xa7\xf4\xcb\x61\x47\xcc\x5d\xb1\x2b\x6b\xca\x85\x53\xbf\xba\x78\x79\x1a\x51\x11\x91\x68\x12\x85\x2e\x02\x20\x2e\xd2\x5c\x17\xb5\x82\x02\xd5\x80\x46\xb7\xe5\x0f\xc2\x8c\xb1\xbb\x82\xc4\x1d\x69\x04\x03\x42\x0b\xaf\x5a\xad\xe1\xf1\x31\xc0";
+    let fp_in = ["", "abc", ca_cert, leaf, direct, "hello", "k3s", ca_cert];
+    for i in 8 {
+        var fp = str(if i == 7 { "nonempty" } else { "" });
+        let ok = crypto_x509::cert_fingerprint_sha1(fp_in[i], fp);
+        let post = if i == 0 { fp[..] == "SHA1=DA39A3EE5E6B4B0D3255BFEF95601890AFD80709" }
+            else if i == 1 { fp[..] == "SHA1=A9993E364706816ABA3E25717850C26C9CD0D89D" }
+            else if i == 2 { fp[..] == "SHA1=F33952FA288C50691C8FD46CEBC42F56580A2A1F" }
+            else if i == 7 { fp[..] == "nonempty" }
+            else { fp.len == 45 && starts_with(fp, "SHA1=") };
+        law(294 + i, i < 7, ok, post);
+    }
+    let pem_labels = ["CERTIFICATE", "EC PRIVATE KEY", "PUBLIC KEY", "X509 CRL", "", "bad-label", "CERTIFICATE", "lower"];
+    let pem_bodies = [ca_cert, leaf_key, leaf, direct, ca_cert, ca_cert, "", ca_cert];
+    for i in 8 {
+        var out = str("");
+        let ok = crypto_x509::pem_encode(pem_labels[i], pem_bodies[i], out);
+        let post = if i < 4 { starts_with(out, str("-----BEGIN ", pem_labels[i], "-----\n")) && ends_with(out, str("-----END ", pem_labels[i], "-----\n")) } else { out.len == 0 };
+        law(302 + i, i < 4, ok, post);
+    }
+
+    // 310..341 (32): Pure-K P-256 X.509 v3 server cert issuance & validate_p256 cross-verification.
+    var issued = str("");
+    let ok_issue = crypto_x509::issue_server_cert(
+        ca_cert, ca_key, leaf_key, "k3s", "k3s",
+        "localhost\nkubernetes.default.svc\n*.k3s.local\n127.0.0.1\n10.43.0.1\n::1\nlocalhost",
+        "\x01\x23\x45\x67", 20270101000000, 20280101000000, issued,
+    );
+    law(310, true, ok_issue, issued.len > 200 && crypto_x509::cert_not_after(issued) == 20280101000000);
+    let check_hosts = ["localhost", "kubernetes.default.svc", "127.0.0.1", "10.43.0.1", "evil.invalid", "127.0.0.2"];
+    for i in 6 {
+        var pub = sentinel;
+        let ok = crypto_x509::validate_p256(issued, "", ca_cert, check_hosts[i], 20270601000000, pub);
+        law(311 + i, i < 4, ok, if i < 4 { pub[..] == leaf_key[56..121] } else { pub[..] == sentinel[..] });
+    }
+    let val_times = [20261231235959, 20270101000000, 20280101000000, 20280101000001];
+    for i in 4 {
+        var pub = sentinel;
+        let ok = crypto_x509::validate_p256(issued, "", ca_cert, "localhost", val_times[i], pub);
+        law(317 + i, i == 1 || i == 2, ok, if i == 1 || i == 2 { pub[..] == leaf_key[56..121] } else { pub[..] == sentinel[..] });
+    }
+    var pub_w = sentinel;
+    law(321, false, crypto_x509::validate_p256(issued, "", root1, "localhost", 20270601000000, pub_w), pub_w[..] == sentinel[..]);
+    var tampered = str(issued);
+    tampered[tampered.len - 1] ^= 1;
+    law(322, false, crypto_x509::validate_p256(tampered, "", ca_cert, "localhost", 20270601000000, pub_w), pub_w[..] == sentinel[..]);
+    law(323, false, crypto_x509::cert_is_expiring(issued, 20270901000000, 90), true);
+    law(324, true, crypto_x509::cert_is_expiring(issued, 20271005000000, 90), true);
+    var ifp = str("");
+    law(325, true, crypto_x509::cert_fingerprint_sha1(issued, ifp), ifp.len == 45 && starts_with(ifp, "SHA1="));
+    var long_cert = str("");
+    let ok_long = crypto_x509::issue_server_cert(ca_cert, ca_key, leaf_key, "k3s", "k3s", "localhost", "\x02", 20270101000000, 20520101000000, long_cert);
+    law(326, true, ok_long, crypto_x509::cert_not_after(long_cert) == 20520101000000);
+    for i in 15 {
+        var out = str(if i == 14 { "keep" } else { "" });
+        var ok = false;
+        if i == 0 { ok = crypto_x509::issue_server_cert(ca_cert, leaf_key, leaf_key, "k3s", "k3s", "localhost", "\x01", 20270101000000, 20280101000000, out); }
+        else if i == 1 { ok = crypto_x509::issue_server_cert(leaf, ca_key, leaf_key, "k3s", "k3s", "localhost", "\x01", 20270101000000, 20280101000000, out); }
+        else if i == 2 { ok = crypto_x509::issue_server_cert(ca_cert, ca_key, leaf_key, "k3s", "k3s", "", "\x01", 20270101000000, 20280101000000, out); }
+        else if i == 3 { ok = crypto_x509::issue_server_cert(ca_cert, ca_key, leaf_key, "k3s", "k3s", "bad host", "\x01", 20270101000000, 20280101000000, out); }
+        else if i == 4 { ok = crypto_x509::issue_server_cert(ca_cert, ca_key, leaf_key, "k3s", "k3s", "localhost", "\x01", 20280101000000, 20270101000000, out); }
+        else if i == 5 { ok = crypto_x509::issue_server_cert(ca_cert, ca_key, leaf_key, "k3s", "k3s", "localhost", "\x01", 20270101000000, 20270101000000, out); }
+        else if i == 6 { ok = crypto_x509::issue_server_cert(ca_cert, ca_key, leaf_key, "k3s", "k3s", "localhost", "\x80", 20270101000000, 20280101000000, out); }
+        else if i == 7 { ok = crypto_x509::issue_server_cert(ca_cert, ca_key, leaf_key, "k3s", "k3s", "localhost", "", 20270101000000, 20280101000000, out); }
+        else if i == 8 { ok = crypto_x509::issue_server_cert(ca_cert, ca_key, ca_key[..60], "k3s", "k3s", "localhost", "\x01", 20270101000000, 20280101000000, out); }
+        else if i == 9 { ok = crypto_x509::issue_server_cert(ca_cert, ca_key[..60], leaf_key, "k3s", "k3s", "localhost", "\x01", 20270101000000, 20280101000000, out); }
+        else if i == 10 { ok = crypto_x509::issue_server_cert(ca_cert, ca_key, leaf_key, "", "k3s", "localhost", "\x01", 20270101000000, 20280101000000, out); }
+        else if i == 11 { ok = crypto_x509::issue_server_cert(ca_cert, ca_key, leaf_key, "k3s", "", "localhost", "\x01", 20270101000000, 20280101000000, out); }
+        else if i == 12 { ok = crypto_x509::issue_server_cert(ca_cert, ca_key, leaf_key, "k3s", "k3s", "localhost", "\x00\x01", 20270101000000, 20280101000000, out); }
+        else if i == 13 { ok = crypto_x509::issue_server_cert(ca_cert, ca_key, leaf_key, "k3s", "k3s", "localhost", "\x01", 20260101000000, 20270101000000, out); }
+        else { ok = crypto_x509::issue_server_cert(ca_cert, ca_key, leaf_key, "k3s", "k3s", "localhost", "\x01", 20270101000000, 20280101000000, out); }
+        law(327 + i, false, ok, if i == 14 { out[..] == "keep" } else { out.len == 0 });
+    }
 }

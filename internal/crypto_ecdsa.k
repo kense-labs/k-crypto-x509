@@ -1,5 +1,6 @@
 namespace crypto_ecdsa;
 import std;
+import os;
 import .modular;
 import .digest_sha2;
 struct Point { x: modular::Num = modular::Num { .. }, y: modular::Num = modular::Num { .. }, z: modular::Num = modular::Num { .. } }
@@ -75,4 +76,138 @@ fn verify_ecdsa(key: const PublicKey&, algorithm: const u8[:], message: const u8
     var x = modular::leave(f, modular::mul(f, sum.x, inverse(f, square(f, sum.z))));
     if modular::cmp(x, n.modulus, 8) >= 0 { x = modular::sub_raw(x, n.modulus, 8); }
     return if modular::cmp(x, r, 8) == 0 { 0 } else { 4 };
+}
+
+// RFC 6979 section 3.2 deterministic ECDSA-P256-SHA256 signing & SEC1 key encoding.
+fn mac256(key: const u8[:], data: const u8[:]) -> u8[32] {
+    assert(key.len == 32);
+    var inner: u8[64] = [54; 64];
+    var outer: u8[64] = [92; 64];
+    for i in 32 { inner[i] ^= key[i]; outer[i] ^= key[i]; }
+    var h = digest_sha2::sha256_init();
+    digest_sha2::sha256_update(h, inner);
+    digest_sha2::sha256_update(h, data);
+    let mid = digest_sha2::sha256_final(h);
+    var g = digest_sha2::sha256_init();
+    digest_sha2::sha256_update(g, outer);
+    digest_sha2::sha256_update(g, mid);
+    return digest_sha2::sha256_final(g);
+}
+fn reduce_order(n: const modular::Field&, x: modular::Num) -> modular::Num {
+    if modular::cmp(x, n.modulus, 8) >= 0 { return modular::sub_raw(x, n.modulus, 8); }
+    return x;
+}
+fn select_num(a: modular::Num, b: modular::Num, mask: u64) -> modular::Num {
+    var out = a;
+    for i in 8 { out.w[i] ^= (a.w[i] ^ b.w[i]) & mask; }
+    return out;
+}
+fn times_base(f: const modular::Field&, scalar: modular::Num) -> Point {
+    let generator = base(f);
+    var p = Point { .. };
+    for j in 256 {
+        let bit = 255 - j;
+        let mask = ((scalar.w[bit / 32] >> (bit % 32)) & 1) * modular::MASK;
+        let doubled = double_point(f, p);
+        let added = plus(f, doubled, generator);
+        p = Point { select_num(doubled.x, added.x, mask), select_num(doubled.y, added.y, mask), select_num(doubled.z, added.z, mask) };
+    }
+    return p;
+}
+fn der_int(bytes: const u8[:], out: u8[>..]&) {
+    var first = 0;
+    while first + 1 < bytes.len && bytes[first] == 0 { first += 1; }
+    let padded = bytes[first] >= 128;
+    out.push(2);
+    out.push((bytes.len - first + (if padded { 1 } else { 0 })) as u8);
+    if padded { out.push(0); }
+    out.append(bytes[first..]);
+}
+fn sign_p256(secret: const u8[:], point: const u8[:], message: const u8[:], out: u8[>..]&) -> bool {
+    if secret.len != 32 || point.len != 65 { return false; }
+    let n = order();
+    let d = modular::load(secret);
+    if modular::zero(d, 8) || modular::cmp(d, n.modulus, 8) >= 0 { return false; }
+    var key = PublicKey { .. };
+    if init(key, point) != 0 { return false; }
+    let f = prime();
+    let pub = times_base(f, d);
+    let zz = square(f, pub.z);
+    let px = modular::mul(f, key.point.x, zz);
+    let py = modular::mul(f, key.point.y, modular::mul(f, zz, pub.z));
+    if modular::cmp(pub.x, px, 8) != 0 || modular::cmp(pub.y, py, 8) != 0 { return false; }
+    let digest = digest_sha2::sha256(message);
+    let z = reduce_order(n, modular::load(digest));
+    var input: u8[97] = [0; 97];
+    modular::store(z, input[65..]);
+    var v: u8[32] = [1; 32];
+    var k: u8[32] = [0; 32];
+    for i in 32 { input[33 + i] = secret[i]; }
+    for step in 2 {
+        for i in 32 { input[i] = v[i]; }
+        input[32] = step as u8;
+        k = mac256(k, input);
+        v = mac256(k, v);
+    }
+    for attempt in 16 {
+        v = mac256(k, v);
+        let nonce = modular::load(v);
+        if !modular::zero(nonce, 8) && modular::cmp(nonce, n.modulus, 8) < 0 {
+            let p = times_base(f, nonce);
+            let x = modular::leave(f, modular::mul(f, p.x, inverse(f, square(f, p.z))));
+            let r = reduce_order(n, x);
+            let rd = modular::mul(n, modular::enter(n, r), d);
+            let s = modular::mul(n, inverse(n, modular::enter(n, nonce)), modular::add(n, z, rd));
+            if !modular::zero(r, 8) && !modular::zero(s, 8) {
+                var bytes: u8[32] = [0; 32];
+                var body = str("");
+                modular::store(r, bytes);
+                der_int(bytes, body);
+                modular::store(s, bytes);
+                der_int(bytes, body);
+                var sig = str("");
+                sig.push(48); sig.push(body.len as u8); sig.append(body);
+                if verify_ecdsa(key, "ECDSA-P256-SHA256-DER", message, sig) != 0 { return false; }
+                out.append(sig);
+                return true;
+            }
+        }
+        for i in 32 { input[i] = v[i]; }
+        input[32] = 0;
+        k = mac256(k, input[..33]);
+        v = mac256(k, v);
+    }
+    return false;
+}
+fn encode_sec1(scalar: const u8[:], out: u8[:]) -> bool {
+    if scalar.len != 32 || out.len != 121 { return false; }
+    let d = modular::load(scalar);
+    let n = order();
+    if modular::zero(d, 8) || modular::cmp(d, n.modulus, 8) >= 0 { return false; }
+    let f = prime();
+    let p = times_base(f, d);
+    if modular::zero(p.z, 8) { return false; }
+    let inv = inverse(f, p.z);
+    let zz = square(f, inv);
+    let x = modular::leave(f, modular::mul(f, p.x, zz));
+    let y = modular::leave(f, modular::mul(f, p.y, modular::mul(f, zz, inv)));
+    var result: u8[121] = [0; 121];
+    let prefix = "\x30\x77\x02\x01\x01\x04\x20";
+    let curve = "\xa0\x0a\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07\xa1\x44\x03\x42\x00\x04";
+    for i in prefix.len { result[i] = prefix[i]; }
+    for i in 32 { result[7 + i] = scalar[i]; }
+    for i in curve.len { result[39 + i] = curve[i]; }
+    modular::store(x, result[57..89]);
+    modular::store(y, result[89..121]);
+    for i in 121 { out[i] = result[i]; }
+    return true;
+}
+fn generate_sec1(out: u8[:]) -> bool {
+    if out.len != 121 { return false; }
+    var candidate: u8[32] = [0; 32];
+    for attempt in 16 {
+        if !random_bytes(candidate[..]) { return false; }
+        if encode_sec1(candidate, out) { return true; }
+    }
+    return false;
 }
