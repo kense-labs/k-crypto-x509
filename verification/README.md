@@ -1,19 +1,19 @@
 # 有限域契约验证
 
-- 实现提交 `e9dc4bae4027fc29903d650140a502e1fad3951b`，工具 `k v0.4.1-65-gaa152f5 (runtime ad0b647c1a57)`
-- [端到端程序](../tests/e2e.k) 通过。验证范围为保留固定 Ed25519 根公钥直签的单 DNS SAN 校验。P-256/SHA-256 路径支持 DER 根直接签发或经过一层中间证书，核对有效期、签发者名称、签名、CA 路径长度、密钥用途、服务端用途及多项 SAN 中的精确小写 DNS 或 IPv4 匹配。未覆盖完整 PKIX、撤销、通配符、IPv6 匹配和其他算法组合，限实验环境。
-- [独立判据及枚举](model.k) 生成 222 个观察值，期望为真的有 8 个，为假的有 214 个。
-- 输入边界为保留原 72 项 Ed25519 判据，增加 10 组 P-256 路径或输出条件、5 个名称和 3 个时间点的 150 项组合，共 222 项。独立 OpenSSL 证书覆盖直签、中间证书、用途错误、路径长度限制、缺少中间证书、两级签名篡改、尾随数据及短输出。失败检查输出未变化。
-- 契约文件 SHA-256 为 `2fd015d97ff4a5ffa888954e8bf3346bc2e070e0bfa8cc8f43bc65ea0ff5a286`。
+- 实现提交 `7d90165ec7ec27de2329f911b92c818de6427dbd`，工具 `k v0.2.2-1-gad64ed9-dirty (runtime 2f7840622c2e)`
+- [端到端程序](../tests/e2e.k) 通过。验证范围为保留固定 Ed25519 根公钥直签的单 DNS SAN 校验与 P-256/SHA-256 路径校验，并新增面向 dynamiclistener 的 SAN 校验、RFC 6125 单标签通配符覆盖、listener.cattle.io/cn-* 注解键哈希截断、MaxSANs 门限、证书到期窗口判定、SHA-1 指纹、PEM 编码及纯 K P-256 X.509 v3 服务端证书签发。未覆盖完整 PKIX、撤销、ACME 或恒定时间实现，限实验环境。
+- [独立判据及枚举](model.k) 生成 342 个观察值，期望为真的有 65 个，为假的有 277 个。
+- 输入边界为保留原 222 项 Ed25519 与 P-256 校验判据，新增 120 项动态证书管理判据（SAN/通配符/注解键 24 项、needs_update 与 MaxSANs 24 项、到期窗口 24 项、SHA-1 指纹与 PEM 16 项、纯 K P-256 服务端证书签发及 validate_p256 交叉复核 32 项），共 342 项。失败路径检查输出未变化。
+- 契约文件 SHA-256 为 `b908f41c77c8605b4fabbe5d7da253c8aece59dcbc1eaa3862055010f2eedc06`。
 
 ## 结果
 
 ```text
-states: 443 generated, 222 distinct, 0 left on queue, depth 2
-actions (times enabled): Done=221 Evaluate=221
+states: 683 generated, 342 distinct, 0 left on queue, depth 2
+actions (times enabled): Done=341 Evaluate=341
 VERDICT: PASS
-states: 445 generated, 223 distinct, 0 left on queue, depth 2
-actions (times enabled): Done=222 Evaluate=222
+states: 685 generated, 343 distinct, 0 left on queue, depth 2
+actions (times enabled): Done=342 Evaluate=342
 VERDICT: PASS
 ```
 
@@ -21,7 +21,7 @@ TLC 穷举前 N−1 和全部 N 个观察值。每个编号由 K 测试程序的
 
 ## 反例
 
-在临时副本把 `    return matched && usage && server;` 改为 `    return matched && usage;` 后，第 102 号观察值出现反例。预期 0，实际 1，后置条件 0。模型中反转 Observed 判断也触发 ContractHolds 违规。原始源码未被更改。
+在临时副本把 `        if max_sans > 0 && count >= max_sans { return false; }` 改为 `        if false { return false; }` 后，第 250 号观察值出现反例。预期 0，实际 1，后置条件 1。模型中反转 Observed 判断也触发 ContractHolds 违规。原始源码未被更改。
 
 ## 复核
 
