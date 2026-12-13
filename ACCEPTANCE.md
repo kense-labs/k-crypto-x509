@@ -7,5 +7,6 @@
 | 01 | 为证书解析信任构造最小有效后端句柄与请求，调用 validate_chain。对照组覆盖有效测试向量与替换单字节的样例。分别保存输入和输出 | 检查校验状态或资源句柄的可观察结果。封装成熟实现，校验标准向量、无效输入和资源释放路径 |
 | 02 | 给 `validate_chain` 传入超出声明范围的后端句柄与请求，检查 `x509_diagnostic` | 未通过验证时不交付受保护结果 |
 | 03 | 在独立上下文中重放 01，交错执行一次失败路径 | 两份输入互不污染，成功样本仍符合 01，未遗留资源 |
+| 04 | 调用 `san_valid`、`san_covered_by_wildcard`、`cn_annotation_key`、`needs_update`、`cert_is_expiring`、`cert_fingerprint_sha1`、`pem_encode` 与 `issue_server_cert` | 动态签发的 P-256 服务端证书通过 `validate_p256`；通配符覆盖、`max_sans` 上限、长/IPv6/通配符注解键与到期窗口均与 `dynamiclistener` 契约一致；错误 CA 私钥、非 CA 证书或非法 SAN 均被拒绝且不污染输出 |
 
 验收依据为「封装成熟实现，校验标准向量、无效输入和资源释放路径」。需保存实际输入、预期结果和可重复的运行命令。仅提交文档不能视为验收通过。
