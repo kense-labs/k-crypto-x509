@@ -647,8 +647,8 @@ fn valid_label_text(s: const u8[:]) -> bool {
     return true;
 }
 fn issue_server_cert(
-    ca_der: const u8[:], ca_key_sec1: const u8[:], leaf_key_sec1: const u8[:],
-    cn: const u8[:], org: const u8[:], sans_nl: const u8[:], serial: const u8[:],
+    ca_der:     const u8[:], ca_key_sec1: const u8[:], leaf_key_sec1: const u8[:],
+    cn:         const u8[:], org: const u8[:], sans_nl: const u8[:], serial: const u8[:],
     not_before: i64, not_after: i64, out_der: u8[>..]&,
 ) -> bool {
     if out_der.len != 0 || !valid_label_text(cn) || !valid_label_text(org) { return false; }
