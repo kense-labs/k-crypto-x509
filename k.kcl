@@ -1,6 +1,6 @@
 package {
     name = "crypto_x509"
-    version = "0.2.0"
+    version = "0.2.1"
     license = "MIT"
     edition = "2026"
     description = "K0322 K 证书解析信任 (数据格式与安全 / 密码服务)"

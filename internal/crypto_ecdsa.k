@@ -124,6 +124,9 @@ fn der_int(bytes: const u8[:], out: u8[>..]&) {
     out.append(bytes[first..]);
 }
 fn sign_p256(secret: const u8[:], point: const u8[:], message: const u8[:], out: u8[>..]&) -> bool {
+    return sign_p256_drbg(secret, point, message, 0, out);
+}
+fn sign_p256_drbg(secret: const u8[:], point: const u8[:], message: const u8[:], skip: i64, out: u8[>..]&) -> bool {
     if secret.len != 32 || point.len != 65 { return false; }
     let n = order();
     let d = modular::load(secret);
@@ -152,7 +155,7 @@ fn sign_p256(secret: const u8[:], point: const u8[:], message: const u8[:], out:
     for attempt in 16 {
         v = mac256(k, v);
         let nonce = modular::load(v);
-        if !modular::zero(nonce, 8) && modular::cmp(nonce, n.modulus, 8) < 0 {
+        if attempt >= skip && !modular::zero(nonce, 8) && modular::cmp(nonce, n.modulus, 8) < 0 {
             let p = times_base(f, nonce);
             let x = modular::leave(f, modular::mul(f, p.x, inverse(f, square(f, p.z))));
             let r = reduce_order(n, x);
@@ -203,9 +206,12 @@ fn encode_sec1(scalar: const u8[:], out: u8[:]) -> bool {
     return true;
 }
 fn generate_sec1(out: u8[:]) -> bool {
+    return generate_sec1_tries(out, 16);
+}
+fn generate_sec1_tries(out: u8[:], tries: i64) -> bool {
     if out.len != 121 { return false; }
     var candidate: u8[32] = [0; 32];
-    for attempt in 16 {
+    for attempt in tries {
         if !random_bytes(candidate[..]) { return false; }
         if encode_sec1(candidate, out) { return true; }
     }

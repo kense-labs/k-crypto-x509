@@ -1,5 +1,7 @@
 import std;
 import crypto_x509 from "..";
+import crypto_x509.internal.crypto_ecdsa;
+import crypto_x509.internal.digest_sha2;
 
 fn main() {
     let root: u8[32] = [3, 161, 7, 191, 243, 206, 16, 190, 29, 112, 221, 24, 231, 75, 192, 153, 103, 228, 214, 48, 155, 165, 13, 95, 29, 220, 134, 100, 18, 85, 49, 184]; let cert: u8[239] = [48, 129, 236, 48, 129, 159, 160, 3, 2, 1, 2, 2, 1, 101, 48, 5, 6, 3, 43, 101, 112, 48, 18, 49, 16, 48, 14, 6, 3, 85, 4, 3, 12, 7, 84, 101, 115, 116, 32, 67, 65, 48, 30, 23, 13, 50, 53, 48, 49, 48, 49, 48, 48, 48, 48, 48, 48, 90, 23, 13, 51, 48, 48, 49, 48, 49, 48, 48, 48, 48, 48, 48, 90, 48, 20, 49, 18, 48, 16, 6, 3, 85, 4, 3, 12, 9, 108, 111, 99, 97, 108, 104, 111, 115, 116, 48, 42, 48, 5, 6, 3, 43, 101, 112, 3, 33, 0, 41, 172, 186, 225, 65, 188, 202, 240, 178, 46, 26, 148, 211, 77, 11, 199, 54, 30, 82, 109, 11, 254, 18, 200, 151, 148, 188, 147, 34, 150, 109, 215, 163, 24, 48, 22, 48, 20, 6, 3, 85, 29, 17, 4, 13, 48, 11, 130, 9, 108, 111, 99, 97, 108, 104, 111, 115, 116, 48, 5, 6, 3, 43, 101, 112, 3, 65, 0, 113, 116, 63, 248, 236, 112, 144, 190, 169, 178, 113, 237, 157, 29, 51, 17, 242, 103, 99, 107, 110, 181, 2, 86, 134, 193, 250, 207, 103, 227, 182, 252, 79, 69, 90, 43, 48, 188, 161, 30, 237, 65, 78, 199, 206, 240, 254, 224, 141, 119, 80, 205, 113, 118, 190, 243, 75, 53, 129, 176, 201, 202, 249, 7];
@@ -71,5 +73,19 @@ fn main() {
     assert(!crypto_x509::validate_p256(issued, "", ca_cert, "evil.invalid", 20270601000000, pub_out));
     var pem = str("");
     assert(crypto_x509::pem_encode("CERTIFICATE", issued, pem) && starts_with(pem, "-----BEGIN CERTIFICATE-----\n"));
+    // Exercise GeneralizedTime (>=2050) issuance & parsing, SHA-256 tail padding, and internal ECDSA DRBG branches.
+    var long_cert = str("");
+    assert(crypto_x509::issue_server_cert(ca_cert, ca_key, fresh_key, "k3s", "k3s", "localhost", "\x05", 20270101000000, 20550101000000, long_cert));
+    assert(crypto_x509::cert_not_after(long_cert) == 20550101000000);
+    var m60 = str(""); for i in 60 { m60.push(97); }
+    let h60 = digest_sha2::sha256(m60);
+    assert(h60.len == 32);
+    var ekey = crypto_ecdsa::PublicKey { .. };
+    assert(crypto_ecdsa::init(ekey, fresh_key[56..121]) == 0 && crypto_ecdsa::verify_ecdsa(ekey, "RS256", "m", "\0") == 2);
+    var esig = str("");
+    assert(crypto_ecdsa::sign_p256_drbg(fresh_key[7..39], fresh_key[56..121], "sample", 1, esig));
+    assert(!crypto_ecdsa::sign_p256_drbg(fresh_key[7..39], fresh_key[56..121], "sample", 16, esig));
+    var esec: u8[121] = [0; 121];
+    assert(!crypto_ecdsa::generate_sec1_tries(esec, 0));
     print("E2E OK");
 }
